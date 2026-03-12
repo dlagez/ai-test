@@ -19,6 +19,7 @@ storage/
 Thumbs.db
 
 data/raw/*
+data/ocr/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep

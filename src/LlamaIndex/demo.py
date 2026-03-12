@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import requests
 from dotenv import load_dotenv
 from llama_index.core import (
     Settings,
@@ -24,13 +25,82 @@ class RuntimeConfig:
     api_base: str
     llm_model: str
     embed_model: str
+    embed_api_base: str
+    embed_api_key: str
+    use_local_embedding: bool
     docs_dir: Path
     persist_dir: Path
+    query_file: Path
     query: str
+
+
+def load_query_text(query_file: Path, fallback_query: str) -> str:
+    if query_file.exists():
+        text = query_file.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+        print(f"Prompt file is empty: {query_file}. Falling back to RAG_QUERY.")
+    else:
+        print(f"Prompt file not found: {query_file}. Falling back to RAG_QUERY.")
+    return fallback_query
+
+
+def resolve_local_embedding_model(
+    embed_api_base: str, configured_model: str, timeout: float = 10.0
+) -> str:
+    models_url = f"{embed_api_base.rstrip('/')}/models"
+    try:
+        response = requests.get(models_url, timeout=timeout)
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:
+        print(
+            f"Warning: failed to query local embedding models from {models_url}: {exc}. "
+            "Use LOCAL_EMBEDDING_MODEL as-is."
+        )
+        return configured_model
+
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    if not isinstance(data, list):
+        print(
+            f"Warning: unexpected /models response from {models_url}. "
+            "Use LOCAL_EMBEDDING_MODEL as-is."
+        )
+        return configured_model
+
+    model_ids: list[str] = []
+    root_to_id: dict[str, str] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("id")
+        root = item.get("root")
+        if isinstance(model_id, str) and model_id:
+            model_ids.append(model_id)
+            if isinstance(root, str) and root:
+                root_to_id[root] = model_id
+
+    if configured_model in model_ids:
+        return configured_model
+
+    if configured_model in root_to_id:
+        resolved = root_to_id[configured_model]
+        print(
+            "Resolved LOCAL_EMBEDDING_MODEL from root path "
+            f"'{configured_model}' to model id '{resolved}'."
+        )
+        return resolved
+
+    available = ", ".join(model_ids) if model_ids else "(none)"
+    raise EnvironmentError(
+        f"LOCAL_EMBEDDING_MODEL '{configured_model}' not found at {models_url}. "
+        f"Available model ids: {available}"
+    )
 
 
 def load_runtime_config() -> RuntimeConfig:
     load_dotenv()
+    project_root = Path(__file__).resolve().parents[2]
 
     api_key = os.getenv("OPENAI_API_KEY")
     api_base = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
@@ -41,14 +111,48 @@ def load_runtime_config() -> RuntimeConfig:
             "OPENAI_BASE_URL (or OPENAI_API_BASE) is required for OpenAI-compatible APIs."
         )
 
+    local_embed_base = os.getenv("LOCAL_EMBEDDING_BASE_URL", "").strip()
+    local_embed_model = os.getenv("LOCAL_EMBEDDING_MODEL", "").strip()
+    local_embed_key = os.getenv("LOCAL_EMBEDDING_API_KEY", "").strip()
+
+    if bool(local_embed_base) != bool(local_embed_model):
+        raise EnvironmentError(
+            "LOCAL_EMBEDDING_BASE_URL and LOCAL_EMBEDDING_MODEL must be set together."
+        )
+
+    if local_embed_base and local_embed_model:
+        embed_model = resolve_local_embedding_model(
+            embed_api_base=local_embed_base, configured_model=local_embed_model
+        )
+        embed_api_base = local_embed_base
+        # Many OpenAI-compatible local servers accept any non-empty key.
+        embed_api_key = local_embed_key or api_key or "EMPTY"
+        use_local_embedding = True
+    else:
+        embed_model = os.getenv("EMBED_MODEL", "text-embedding-v3")
+        embed_api_base = api_base
+        embed_api_key = api_key
+        use_local_embedding = False
+
+    query_file = Path(os.getenv("RAG_QUERY_FILE", "prompts/rag_query.txt"))
+    if not query_file.is_absolute():
+        query_file = project_root / query_file
+
+    fallback_query = os.getenv("RAG_QUERY", "What are the high-risk clauses in this contract?")
+    query = load_query_text(query_file=query_file, fallback_query=fallback_query)
+
     return RuntimeConfig(
         api_key=api_key,
         api_base=api_base,
         llm_model=os.getenv("LLM_MODEL", "qwen-plus"),
-        embed_model=os.getenv("EMBED_MODEL", "text-embedding-v3"),
+        embed_model=embed_model,
+        embed_api_base=embed_api_base,
+        embed_api_key=embed_api_key,
+        use_local_embedding=use_local_embedding,
         docs_dir=Path(os.getenv("RAG_DOCS_DIR", "data")),
         persist_dir=Path(os.getenv("RAG_PERSIST_DIR", "storage")),
-        query=os.getenv("RAG_QUERY", "What are the high-risk clauses in this contract?"),
+        query_file=query_file,
+        query=query,
     )
 
 
@@ -118,8 +222,8 @@ def configure_openai_compatible_client(config: RuntimeConfig) -> OpenAI:
     Settings.embed_model = OpenAIEmbedding(
         model="text-embedding-3-small",
         model_name=config.embed_model,
-        api_key=config.api_key,
-        api_base=config.api_base,
+        api_key=config.embed_api_key,
+        api_base=config.embed_api_base,
     )
     return client
 
@@ -187,7 +291,10 @@ def main() -> None:
 
     print(f"LLM model: {config.llm_model}")
     print(f"Embedding model: {config.embed_model}")
-    print(f"Base URL: {config.api_base}")
+    print(f"LLM Base URL: {config.api_base}")
+    print(f"Embedding Base URL: {config.embed_api_base}")
+    print(f"Use local embedding: {config.use_local_embedding}")
+    print(f"Query prompt file: {config.query_file}")
 
     index = get_or_create_index(config.docs_dir, config.persist_dir)
     if index is None:
