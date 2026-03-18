@@ -1,4 +1,5 @@
 ﻿import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -32,6 +33,28 @@ class RuntimeConfig:
     persist_dir: Path
     query_file: Path
     query: str
+
+
+def print_step_time(step: str, start_time: float) -> None:
+    elapsed = time.perf_counter() - start_time
+    print(f"[TIME] {step:<36} {elapsed:.3f}s")
+
+
+def print_usage(stage: str, response: object) -> None:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        print(f"[USAGE] {stage:<36} usage unavailable")
+        return
+
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    total_tokens = getattr(usage, "total_tokens", None)
+    print(
+        f"[USAGE] {stage:<36} "
+        f"prompt_tokens={prompt_tokens}, "
+        f"completion_tokens={completion_tokens}, "
+        f"total_tokens={total_tokens}"
+    )
 
 
 def load_query_text(query_file: Path, fallback_query: str) -> str:
@@ -171,50 +194,68 @@ def discover_input_files(docs_dir: Path) -> list[Path]:
 def build_and_persist_index(
     docs_dir: Path, persist_dir: Path, embed_model: BaseEmbedding
 ) -> Optional[VectorStoreIndex]:
+    step_start = time.perf_counter()
     input_files = discover_input_files(docs_dir)
+    print_step_time("discover_input_files", step_start)
     if not input_files:
         print(f"No files found in {docs_dir}. Skip indexing.")
         return None
 
+    step_start = time.perf_counter()
     documents = SimpleDirectoryReader(
         input_files=[str(file_path) for file_path in input_files]
     ).load_data()
+    print_step_time("load_documents", step_start)
     if not documents:
         print(f"No readable documents found in {docs_dir}. Skip indexing.")
         return None
 
+    step_start = time.perf_counter()
     pipeline = IngestionPipeline(
         transformations=[
             SentenceSplitter(chunk_size=300, chunk_overlap=50),
             embed_model,
         ]
     )
-
     nodes = pipeline.run(documents=documents)
+    print_step_time("ingestion_pipeline_run", step_start)
     if not nodes:
         print("No nodes generated from documents. Skip indexing.")
         return None
 
+    step_start = time.perf_counter()
     index = VectorStoreIndex(nodes)
+    print_step_time("build_vector_index", step_start)
+
+    step_start = time.perf_counter()
     index.storage_context.persist(persist_dir=str(persist_dir))
+    print_step_time("persist_index", step_start)
     return index
 
 
 def get_or_create_index(docs_dir: Path, persist_dir: Path) -> Optional[VectorStoreIndex]:
+    total_start = time.perf_counter()
     has_persisted_index = persist_dir.exists() and any(persist_dir.iterdir())
     if has_persisted_index:
         print(f"Loading existing index from: {persist_dir}")
         print(
             "If you changed EMBED_MODEL, remove the storage folder and rebuild the index."
         )
+        step_start = time.perf_counter()
         storage_context = StorageContext.from_defaults(persist_dir=str(persist_dir))
-        return load_index_from_storage(storage_context)
+        index = load_index_from_storage(storage_context)
+        print_step_time("load_index_from_storage", step_start)
+        print_step_time("index_stage_total", total_start)
+        return index
 
     print(f"No persisted index found. Building a new index at: {persist_dir}")
-    return build_and_persist_index(docs_dir, persist_dir, Settings.embed_model)
+    index = build_and_persist_index(docs_dir, persist_dir, Settings.embed_model)
+    print_step_time("index_stage_total", total_start)
+    return index
 
 
 def configure_openai_compatible_client(config: RuntimeConfig) -> OpenAI:
+    step_start = time.perf_counter()
     client = OpenAI(api_key=config.api_key, base_url=config.api_base)
 
     # OpenAIEmbedding validates `model` against OpenAI enums.
@@ -225,21 +266,31 @@ def configure_openai_compatible_client(config: RuntimeConfig) -> OpenAI:
         api_key=config.embed_api_key,
         api_base=config.embed_api_base,
     )
+    print_step_time("configure_clients_and_embedding", step_start)
     return client
 
 
 def answer_directly(client: OpenAI, llm_model: str, query: str) -> str:
+    system_prompt = "You are a helpful assistant. Answer clearly and concisely."
+    print(
+        "[RAG] direct_input_chars="
+        f"{len(system_prompt) + len(query)} (system={len(system_prompt)}, query={len(query)})"
+    )
+
+    step_start = time.perf_counter()
     response = client.chat.completions.create(
         model=llm_model,
         temperature=0,
         messages=[
             {
                 "role": "system",
-                "content": "You are a helpful assistant. Answer clearly and concisely.",
+                "content": system_prompt,
             },
             {"role": "user", "content": query},
         ],
     )
+    print_step_time("llm_direct_completion", step_start)
+    print_usage("llm_direct_completion", response)
     return response.choices[0].message.content or ""
 
 
@@ -250,32 +301,63 @@ def answer_with_rag(
     query: str,
     similarity_top_k: int = 5,
 ) -> str:
+    total_start = time.perf_counter()
+
+    step_start = time.perf_counter()
     retriever = index.as_retriever(similarity_top_k=similarity_top_k)
     nodes = retriever.retrieve(query)
+    print_step_time("rag_retrieve", step_start)
+    print(f"[RAG] retrieved_nodes={len(nodes)}")
 
     if not nodes:
         print("Retriever returned no context. Falling back to direct answer.")
-        return answer_directly(client, llm_model, query)
+        answer = answer_directly(client, llm_model, query)
+        print_step_time("rag_total", total_start)
+        return answer
 
+    per_node_chars = [len(node.node.get_content()) for node in nodes]
+    for i, (node, chars) in enumerate(zip(nodes, per_node_chars), start=1):
+        print(
+            f"[RAG] node_{i}: chars={chars}, score={getattr(node, 'score', None)}"
+        )
+
+    step_start = time.perf_counter()
     context = "\n\n".join(node.node.get_content() for node in nodes)
+    context_chars = len(context)
+    print(
+        f"[RAG] context_chars={context_chars}, "
+        f"context_lines={context.count(chr(10)) + 1 if context else 0}"
+    )
+
+    system_prompt = "You are a retrieval-augmented assistant."
     prompt = (
         "Use only the provided context to answer the question. "
         "If the context is insufficient, say what is missing.\n\n"
         f"Context:\n{context}\n\n"
         f"Question: {query}"
     )
+    print(
+        "[RAG] llm_input_chars="
+        f"{len(system_prompt) + len(prompt)} "
+        f"(system={len(system_prompt)}, user_prompt={len(prompt)})"
+    )
+    print_step_time("rag_build_prompt", step_start)
 
+    step_start = time.perf_counter()
     response = client.chat.completions.create(
         model=llm_model,
         temperature=0,
         messages=[
             {
                 "role": "system",
-                "content": "You are a retrieval-augmented assistant.",
+                "content": system_prompt,
             },
             {"role": "user", "content": prompt},
         ],
     )
+    print_step_time("rag_llm_completion", step_start)
+    print_usage("rag_llm_completion", response)
+    print_step_time("rag_total", total_start)
     return response.choices[0].message.content or ""
 
 
@@ -286,7 +368,12 @@ def print_answer_block(mode: str, answer: str) -> None:
 
 
 def main() -> None:
+    main_total_start = time.perf_counter()
+
+    step_start = time.perf_counter()
     config = load_runtime_config()
+    print_step_time("load_runtime_config", step_start)
+
     client = configure_openai_compatible_client(config)
 
     print(f"LLM model: {config.llm_model}")
@@ -301,12 +388,14 @@ def main() -> None:
         print("No index available. Answering directly with LLM (no RAG).")
         answer = answer_directly(client, config.llm_model, config.query)
         print_answer_block("DIRECT", answer)
+        print_step_time("main_total", main_total_start)
         return
 
     answer = answer_with_rag(
         client, config.llm_model, index, config.query, similarity_top_k=5
     )
     print_answer_block("RAG", answer)
+    print_step_time("main_total", main_total_start)
 
 
 if __name__ == "__main__":

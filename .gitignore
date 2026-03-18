@@ -23,3 +23,4 @@ data/ocr/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+prompts/
